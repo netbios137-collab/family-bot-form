@@ -78,6 +78,65 @@ var CATEGORY_DEFS = {
 // 検知できない差分であることに注意)
 var HOME_SPLIT_TARGET_NAME = 'よし';
 
+// 起床・帰宅時刻の入力欄を表示する「予定」の値。在宅系では出さない
+var WAKE_RETURN_SCHEDULES = ['出社', '学校', 'バイト', 'その他'];
+
+// 起床・帰宅・送り・迎えの既定値。この公開ページには個人ごとの値を一切持たず、
+// GAS(sendDailyQuestions)が「回答する」ボタンのLIFFリンクに本人分だけ付けたクエリ
+// (?df=<JSON>)から、フォーム表示時に読み取る。形式(値はダミー。実際の既定値は
+// この公開ページには書かないこと):
+//   {"times":{"出社":["07:30","18:30"]},"dropoff":"07:00","pickup":"19:00"}
+// クエリが無い・壊れている場合は既定値なし(従来どおりの空欄)のまま動く
+var FORM_DEFAULTS = { times: {}, dropoff: '', pickup: '' };
+
+function isTimeStr(s) {
+  return typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
+}
+
+// LIFFリンクのクエリから既定値を読む。LIFF経由のリダイレクト時はクエリが
+// liff.state(例: "?df=...")に入るため、そちらも見る。HH:mm形式以外の値は捨てる
+function loadFormDefaults() {
+  var result = { times: {}, dropoff: '', pickup: '' };
+  try {
+    var params = new URLSearchParams(location.search);
+    var raw = params.get('df');
+    if (!raw) {
+      var state = params.get('liff.state') || '';
+      var qi = state.indexOf('?');
+      if (qi >= 0) raw = new URLSearchParams(state.slice(qi)).get('df');
+    }
+    if (!raw) return result;
+    var obj = JSON.parse(raw);
+    if (obj && obj.times && typeof obj.times === 'object') {
+      WAKE_RETURN_SCHEDULES.forEach(function (sched) {
+        var pair = obj.times[sched];
+        if (Array.isArray(pair) && pair.length === 2 && isTimeStr(pair[0]) && isTimeStr(pair[1])) {
+          result.times[sched] = [pair[0], pair[1]];
+        }
+      });
+    }
+    if (obj && isTimeStr(obj.dropoff)) result.dropoff = obj.dropoff;
+    if (obj && isTimeStr(obj.pickup)) result.pickup = obj.pickup;
+  } catch (e) {
+    // 既定値は補助機能なので、読み取りに失敗してもフォーム自体は使えるようにする
+  }
+  return result;
+}
+
+// 時刻欄へ既定値を入れる。すでに利用者が手で入力した値は上書きしない
+// (空欄、または前回の自動入力のままの場合だけ入れ直す。予定を選び直したときに
+// 既定値が切り替わるようにするため)。valueが空なら自動入力分をクリアする
+function setAutoFill(input, value) {
+  if (input.value && input.dataset.auto !== '1') return;
+  input.value = value || '';
+  input.dataset.auto = value ? '1' : '';
+}
+
+// 利用者が時刻欄を手で変更したら、以降は自動入力で上書きしない
+function clearAuto(input) {
+  input.dataset.auto = '';
+}
+
 function tokyoTodayParts() {
   var fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit' });
   var parts = fmt.formatToParts(new Date());
@@ -156,6 +215,12 @@ function renderForm(displayName) {
   DATE_KEYS.forEach(function (dateKey) {
     var label = formatDateLabel(dateKey);
 
+    var wakeReturnBlock =
+      '<div class="field" id="wakeReturn_' + dateKey + '" style="display:none;">' +
+      '<div class="label">起床・帰宅</div>' +
+      '<div class="options">起床 <input type="time" id="' + dateKey + '_wakeTime" oninput="clearAuto(this)"> 帰宅 <input type="time" id="' + dateKey + '_returnTime" oninput="clearAuto(this)"></div>' +
+      '</div>';
+
     var baitoBlock =
       '<div class="field" id="baito_' + dateKey + '" style="display:none;">' +
       '<div class="label">バイト①</div>' +
@@ -207,7 +272,7 @@ function renderForm(displayName) {
         categoryBlocks += '<label class="opt"><input type="radio" name="' + groupName + '" value="' + o.value + '" id="' + id + '"' + onchange + '> ' + o.label + '</label>';
       });
       categoryBlocks += '</div></div>';
-      if (category === '予定') categoryBlocks += baitoBlock + otherBlock;
+      if (category === '予定') categoryBlocks += wakeReturnBlock + baitoBlock + otherBlock;
       if (category === '昼食') categoryBlocks += lunchHomeBlock;
     });
 
@@ -219,8 +284,8 @@ function renderForm(displayName) {
       '<label class="opt"><input type="checkbox" id="' + dateKey + '_pickupCheck" onchange="onPickupToggle(\'' + dateKey + '\', \'pickup\', this.checked)"> 迎え</label>' +
       '<label class="opt"><input type="checkbox" id="' + dateKey + '_pickupNoneCheck" onchange="onPickupNoneToggle(\'' + dateKey + '\', this.checked)"> 不要</label>' +
       '</div>' +
-      '<div class="options" id="' + dateKey + '_dropoffTimeWrap" style="display:none;">送り時刻 <input type="time" id="' + dateKey + '_dropoffTimeInput"></div>' +
-      '<div class="options" id="' + dateKey + '_pickupTimeWrap" style="display:none;">迎え時刻 <input type="time" id="' + dateKey + '_pickupTimeInput"></div>' +
+      '<div class="options" id="' + dateKey + '_dropoffTimeWrap" style="display:none;">送り時刻 <input type="time" id="' + dateKey + '_dropoffTimeInput" oninput="clearAuto(this)"></div>' +
+      '<div class="options" id="' + dateKey + '_pickupTimeWrap" style="display:none;">迎え時刻 <input type="time" id="' + dateKey + '_pickupTimeInput" oninput="clearAuto(this)"></div>' +
       '</div>';
 
     html += '<section class="date-block" id="dateBlock_' + dateKey + '"><h2>' + label + '</h2>' +
@@ -232,6 +297,15 @@ function renderForm(displayName) {
 function onScheduleChange(dateKey, value) {
   document.getElementById('baito_' + dateKey).style.display = (value === 'バイト') ? 'block' : 'none';
   document.getElementById('otherDetail_' + dateKey).style.display = (value === 'その他') ? 'block' : 'none';
+
+  // 起床・帰宅は出社/学校/バイト/その他のときだけ入力させ、予定に応じた既定値を入れる
+  var showWakeReturn = WAKE_RETURN_SCHEDULES.indexOf(value) !== -1;
+  document.getElementById('wakeReturn_' + dateKey).style.display = showWakeReturn ? 'block' : 'none';
+  if (showWakeReturn) {
+    var def = FORM_DEFAULTS.times[value] || [];
+    setAutoFill(document.getElementById(dateKey + '_wakeTime'), def[0]);
+    setAutoFill(document.getElementById(dateKey + '_returnTime'), def[1]);
+  }
 }
 
 function onLunchChange(dateKey, value) {
@@ -241,6 +315,8 @@ function onLunchChange(dateKey, value) {
 function onPickupToggle(dateKey, kind, checked) {
   document.getElementById(dateKey + '_' + kind + 'TimeWrap').style.display = checked ? 'block' : 'none';
   if (checked) {
+    // 送り・迎えの既定時刻(あれば)を入れる。手で入力済みの値は上書きしない
+    setAutoFill(document.getElementById(dateKey + '_' + kind + 'TimeInput'), FORM_DEFAULTS[kind]);
     // 送り・迎えのどちらかを選んだら「不要」は排他的に解除する
     var noneCheck = document.getElementById(dateKey + '_pickupNoneCheck');
     if (noneCheck.checked) noneCheck.checked = false;
@@ -303,6 +379,12 @@ function submitAnswers() {
         if (s2) parts.push('バイト2開始:' + s2);
         if (e2) parts.push('バイト2終了:' + e2);
       }
+      if (cat === '予定' && WAKE_RETURN_SCHEDULES.indexOf(v) !== -1) {
+        var wake = document.getElementById(dateKey + '_wakeTime').value;
+        var ret = document.getElementById(dateKey + '_returnTime').value;
+        if (wake) parts.push('起床:' + wake);
+        if (ret) parts.push('帰宅:' + ret);
+      }
       if (cat === '予定' && v === 'その他') {
         var detail = sanitizeText(document.getElementById(dateKey + '_scheduleOther').value);
         if (detail) parts.push('予定詳細:' + detail);
@@ -347,6 +429,7 @@ function submitAnswers() {
 }
 
 function startForm(displayName) {
+  FORM_DEFAULTS = loadFormDefaults();
   renderForm(displayName);
   applyLocks();
   setInterval(applyLocks, 60000);
