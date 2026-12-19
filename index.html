@@ -85,9 +85,27 @@ var WAKE_RETURN_SCHEDULES = ['出社', '学校', 'バイト', 'その他'];
 // GAS(sendDailyQuestions)が「回答する」ボタンのLIFFリンクに本人分だけ付けたクエリ
 // (?df=<JSON>)から、フォーム表示時に読み取る。形式(値はダミー。実際の既定値は
 // この公開ページには書かないこと):
-//   {"times":{"出社":["07:30","18:30"]},"dropoff":"07:00","pickup":"19:00"}
-// クエリが無い・壊れている場合は既定値なし(従来どおりの空欄)のまま動く
-var FORM_DEFAULTS = { times: {}, dropoff: '', pickup: '' };
+//   {"times":{"出社":["07:30","18:30"]},"dropoff":"07:45","pickup":"20:15"}
+// クエリが無い・壊れている場合は既定値なし(従来どおりの空欄)のまま動く。
+// 同じクエリで、本人のフォームの出し分けも受け取る(これも個人ごとの値のため公開ページには持たない):
+//   options: 設問ごとの選択肢の絞り込み {"予定":["出社","その他"]}(この並びで表示。CATEGORY_DEFSに無い値は無視)
+//   hide:    本人には出さない設問の名前の配列 ["昼食"](HIDE_KEYSのどれか)
+var FORM_DEFAULTS = { times: {}, dropoff: '', pickup: '', options: {}, hide: [] };
+
+// hide に指定できる設問(code.gsのisHiddenForMember_と同じ名前)。車・昼食・夕食は
+// 設問そのもの、送迎は送り・迎え・不要の欄、起床帰宅は起床・帰宅の時刻欄を指す
+var HIDE_KEYS = ['車', '昼食', '夕食', '送迎', '起床帰宅'];
+
+// 予定の選択肢のうち、よし用の「在宅」の2分割。options で指定されたときだけ、表示名ではなく
+// GAS側(userId判定)の指定で出せるように、CATEGORY_DEFSの標準の選択肢とは別に持つ
+var HOME_SPLIT_OPTIONS = [
+  { label: '在宅(仕事)', value: '在宅(仕事)' },
+  { label: '在宅(休み)', value: '在宅(休み)' }
+];
+
+function isHidden(key) {
+  return FORM_DEFAULTS.hide.indexOf(key) !== -1;
+}
 
 function isTimeStr(s) {
   return typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
@@ -96,7 +114,7 @@ function isTimeStr(s) {
 // LIFFリンクのクエリから既定値を読む。LIFF経由のリダイレクト時はクエリが
 // liff.state(例: "?df=...")に入るため、そちらも見る。HH:mm形式以外の値は捨てる
 function loadFormDefaults() {
-  var result = { times: {}, dropoff: '', pickup: '' };
+  var result = { times: {}, dropoff: '', pickup: '', options: {}, hide: [] };
   try {
     var params = new URLSearchParams(location.search);
     var raw = params.get('df');
@@ -117,6 +135,20 @@ function loadFormDefaults() {
     }
     if (obj && isTimeStr(obj.dropoff)) result.dropoff = obj.dropoff;
     if (obj && isTimeStr(obj.pickup)) result.pickup = obj.pickup;
+    // 出し分け: 設問名・設問を隠す名前は固定の一覧にあるものだけ受け付ける。
+    // 選択肢の値は文字列のみ受け取り、画面に出すときは必ずCATEGORY_DEFS側の値と照合する
+    if (obj && obj.options && typeof obj.options === 'object') {
+      Object.keys(CATEGORY_DEFS).forEach(function (category) {
+        var list = obj.options[category];
+        if (Array.isArray(list)) {
+          // 異常に長い指定で処理が重くならないよう、20件で打ち切る(選択肢の数より十分多い)
+          result.options[category] = list.slice(0, 20).filter(function (v) { return typeof v === 'string'; });
+        }
+      });
+    }
+    if (obj && Array.isArray(obj.hide)) {
+      result.hide = HIDE_KEYS.filter(function (k) { return obj.hide.indexOf(k) !== -1; });
+    }
   } catch (e) {
     // 既定値は補助機能なので、読み取りに失敗してもフォーム自体は使えるようにする
   }
@@ -215,7 +247,9 @@ function renderForm(displayName) {
   DATE_KEYS.forEach(function (dateKey) {
     var label = formatDateLabel(dateKey);
 
-    var wakeReturnBlock =
+    // 起床・帰宅を本人のフォームから隠す指定の場合は、欄自体を作らない
+    // (onScheduleChange / submitAnswers 側も、欄が無ければ何もしない)
+    var wakeReturnBlock = isHidden('起床帰宅') ? '' :
       '<div class="field" id="wakeReturn_' + dateKey + '" style="display:none;">' +
       '<div class="label">起床・帰宅</div>' +
       '<div class="options">起床 <input type="time" id="' + dateKey + '_wakeTime" oninput="clearAuto(this)"> 帰宅 <input type="time" id="' + dateKey + '_returnTime" oninput="clearAuto(this)"></div>' +
@@ -245,10 +279,13 @@ function renderForm(displayName) {
 
     var categoryBlocks = '';
     CATEGORIES.forEach(function (category) {
+      // 本人のフォームから隠す設問は出さない(車・昼食・夕食)
+      if (isHidden(category)) return;
       var def = CATEGORY_DEFS[category];
       var options = def.options;
       if (category === '予定' && displayName === HOME_SPLIT_TARGET_NAME) {
         // よしだけ「在宅」を「在宅(仕事)」「在宅(休み)」の2択に差し替える
+        // (GASから選択肢の指定(options)が届いた場合は、下の絞り込みがこの結果を置き換える)
         options = [];
         def.options.forEach(function (o) {
           if (o.value === '在宅') {
@@ -258,9 +295,25 @@ function renderForm(displayName) {
             options.push(o);
           }
         });
-      } else if (category === '昼食' && isWeekend(dateKey)) {
-        // 弁当は土日は選べない
-        options = def.options.filter(function (o) { return o.value !== '弁当'; });
+      }
+      // GAS(userId判定)から選択肢の指定が届いていれば、その並びで絞り込む。URLの値は
+      // 一致判定にだけ使い、画面にはCATEGORY_DEFS側の値を出す。指定が空・全て不一致なら標準のまま
+      var allowed = FORM_DEFAULTS.options[category];
+      if (allowed) {
+        var pool = def.options.concat(category === '予定' ? HOME_SPLIT_OPTIONS : []);
+        var picked = [];
+        allowed.forEach(function (v) {
+          var hit = pool.filter(function (o) { return o.value === v; })[0];
+          if (hit && picked.indexOf(hit) === -1) picked.push(hit);
+        });
+        if (picked.length > 0) options = picked;
+      }
+      if (category === '昼食' && isWeekend(dateKey)) {
+        // 弁当は土日は選べない。絞り込みの指定が弁当だけで0件になる場合は標準の選択肢に戻す
+        options = options.filter(function (o) { return o.value !== '弁当'; });
+        if (options.length === 0) {
+          options = def.options.filter(function (o) { return o.value !== '弁当'; });
+        }
       }
       var groupName = dateKey + '_' + category;
       categoryBlocks += '<div class="field"><div class="label">' + def.questionText + '</div><div class="options">';
@@ -276,7 +329,8 @@ function renderForm(displayName) {
       if (category === '昼食') categoryBlocks += lunchHomeBlock;
     });
 
-    var pickupBlock =
+    // 送迎(送り・迎え・不要の欄)を本人のフォームから隠す指定の場合は、欄自体を作らない
+    var pickupBlock = isHidden('送迎') ? '' :
       '<div class="field">' +
       '<div class="label">送迎の有無</div>' +
       '<div class="options">' +
@@ -299,9 +353,11 @@ function onScheduleChange(dateKey, value) {
   document.getElementById('otherDetail_' + dateKey).style.display = (value === 'その他') ? 'block' : 'none';
 
   // 起床・帰宅は出社/学校/バイト/その他のときだけ入力させ、予定に応じた既定値を入れる
+  // (起床・帰宅の欄を隠す指定の本人は、欄自体が無いので何もしない)
+  var wakeReturnField = document.getElementById('wakeReturn_' + dateKey);
   var showWakeReturn = WAKE_RETURN_SCHEDULES.indexOf(value) !== -1;
-  document.getElementById('wakeReturn_' + dateKey).style.display = showWakeReturn ? 'block' : 'none';
-  if (showWakeReturn) {
+  if (wakeReturnField) wakeReturnField.style.display = showWakeReturn ? 'block' : 'none';
+  if (wakeReturnField && showWakeReturn) {
     var def = FORM_DEFAULTS.times[value] || [];
     setAutoFill(document.getElementById(dateKey + '_wakeTime'), def[0]);
     setAutoFill(document.getElementById(dateKey + '_returnTime'), def[1]);
@@ -379,7 +435,7 @@ function submitAnswers() {
         if (s2) parts.push('バイト2開始:' + s2);
         if (e2) parts.push('バイト2終了:' + e2);
       }
-      if (cat === '予定' && WAKE_RETURN_SCHEDULES.indexOf(v) !== -1) {
+      if (cat === '予定' && WAKE_RETURN_SCHEDULES.indexOf(v) !== -1 && !isHidden('起床帰宅')) {
         var wake = document.getElementById(dateKey + '_wakeTime').value;
         var ret = document.getElementById(dateKey + '_returnTime').value;
         if (wake) parts.push('起床:' + wake);
